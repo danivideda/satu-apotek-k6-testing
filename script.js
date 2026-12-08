@@ -4,8 +4,8 @@
  * Goal:
  *   - 5 pharmacies active in parallel
  *   - 2 users per pharmacy (10 concurrent VUs)
- *   - Multiple owners login in setup → collect pharmacies + create codes
- *   - Each VU: pharmacy connect → user login → realistic GET loop
+ *   - Each VU creates its own apotek code (codes are single-use on connect)
+ *   - Pharmacy connect → user login → realistic GET loop
  *
  * Usage:
  *   k6 run script.js
@@ -16,6 +16,11 @@
  *   - DB seeded (just seed)
  *   - Owners (default): seed1@gmail.com, seed2@gmail.com / password123
  *   - Users per pharmacy: password 123456
+ *
+ * Important:
+ *   Pharmacy codes are ONE-TIME USE (deleted after successful connect).
+ *   Each VU therefore creates a fresh code before connect, with retries
+ *   when racing another VU on the same pharmacy.
  */
 
 import http from 'k6/http';
@@ -30,6 +35,7 @@ const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
 const USER_PASSWORD = __ENV.USER_PASSWORD || '123456';
 const TARGET_PHARMACIES = Number(__ENV.TARGET_PHARMACIES || 5);
 const USERS_PER_PHARMACY = 2; // fixed by seed data (user1 + user2)
+const CONNECT_MAX_RETRIES = Number(__ENV.CONNECT_MAX_RETRIES || 5);
 
 /**
  * Owners used during setup to collect pharmacies.
@@ -55,12 +61,12 @@ function loadOwners() {
 
 const OWNERS = loadOwners();
 
-
 // Custom metrics
 const productsListDuration = new Trend('products_list_duration', true);
 const productDetailDuration = new Trend('product_detail_duration', true);
 const loginErrors = new Rate('login_errors');
 const httpErrors = new Counter('http_errors');
+const connectRetries = new Counter('connect_retries');
 
 // ---------------------------------------------------------------------------
 // Options
@@ -73,18 +79,17 @@ export const options = {
       startVUs: 0,
       stages: [
         { duration: '15s', target: 10 }, // ramp-up to 10 VUs (5 pharmacies × 2 users)
-        { duration: '3m', target: 10 },  // steady state 3 minutes
-        { duration: '15s', target: 0 },  // ramp-down
+        { duration: '3m', target: 10 }, // steady state 3 minutes
+        { duration: '15s', target: 0 }, // ramp-down
       ],
       gracefulRampDown: '10s',
     },
   },
   thresholds: {
-    http_req_failed: ['rate<0.02'], // allow a little more room during ramp
+    http_req_failed: ['rate<0.05'], // allow some race retries during connect
     http_req_duration: ['p(95)<800', 'p(99)<1500'],
     login_errors: ['rate<0.05'],
   },
-  // Keep cookies per VU
   noConnectionReuse: false,
 };
 
@@ -103,13 +108,11 @@ function jsonHeaders(extra = {}) {
 }
 
 function getCookie(jar, name) {
-  // k6: cookiesForURL → { cookieName: [value, ...] } or sometimes objects
   const cookies = jar.cookiesForURL(BASE_URL);
   if (!cookies || !cookies[name] || cookies[name].length === 0) {
     return null;
   }
   const raw = cookies[name][0];
-  // value may be a string or an object with .value
   if (typeof raw === 'string') return raw;
   if (raw && typeof raw === 'object' && raw.value) return raw.value;
   return String(raw);
@@ -124,21 +127,21 @@ function csrfHeader(jar, csrfCookieName) {
   return { 'X-CSRF-Token': token };
 }
 
-
 function assertOk(res, name, expectedStatus = 200) {
   const ok = check(res, {
     [`${name} status is ${expectedStatus}`]: (r) => r.status === expectedStatus,
   });
   if (!ok) {
     httpErrors.add(1);
-    console.error(`[${name}] unexpected status=${res.status} body=${String(res.body).slice(0, 300)}`);
+    console.error(
+      `[${name}] unexpected status=${res.status} body=${String(res.body).slice(0, 300)}`
+    );
   }
   return ok;
 }
 
 /**
  * API responses are enveloped as { "data": ... } (and optionally "meta").
- * Returns the inner data, or the raw value if already unwrapped / non-object.
  */
 function unwrapData(body) {
   if (body == null || body === '') return null;
@@ -150,17 +153,125 @@ function unwrapData(body) {
       return null;
     }
   }
-  if (parsed && typeof parsed === 'object' && Object.prototype.hasOwnProperty.call(parsed, 'data')) {
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    Object.prototype.hasOwnProperty.call(parsed, 'data')
+  ) {
     return parsed.data;
   }
   return parsed;
 }
 
+function randomThink(minSec, maxSec) {
+  return minSec + Math.random() * (maxSec - minSec);
+}
+
+/**
+ * Full flow: owner login with password → create code for pharmacy.
+ * Returns { ok, code }.
+ */
+function createCodeForPharmacy(appID, ownerEmail, ownerPassword) {
+  const jar = http.cookieJar();
+
+  const loginRes = http.post(
+    `${BASE_URL}/v1/auth/owners/login`,
+    JSON.stringify({
+      email: ownerEmail,
+      password: ownerPassword,
+    }),
+    {
+      headers: jsonHeaders(),
+      jar,
+      tags: { name: 'owner_login' },
+    }
+  );
+
+  if (loginRes.status !== 204) {
+    console.error(
+      `owner login failed for ${ownerEmail}: ${loginRes.status} ${String(loginRes.body).slice(0, 150)}`
+    );
+    return { ok: false, code: null };
+  }
+
+  const csrf = csrfHeader(jar, 'owner_csrf');
+  const codeRes = http.post(
+    `${BASE_URL}/v1/owner/pharmacies/${appID}/code/create`,
+    '{}',
+    {
+      headers: jsonHeaders(csrf),
+      jar,
+      tags: { name: 'owner_create_code' },
+    }
+  );
+
+  if (codeRes.status !== 201) {
+    console.error(
+      `create code failed for ${appID}: ${codeRes.status} ${String(codeRes.body).slice(0, 150)}`
+    );
+    return { ok: false, code: null };
+  }
+
+  const payload = unwrapData(codeRes.body);
+  const code = payload && payload.code;
+  if (!code || typeof code !== 'string' || code.length !== 6) {
+    console.error(`invalid code payload for ${appID}: ${JSON.stringify(payload)}`);
+    return { ok: false, code: null };
+  }
+
+  return { ok: true, code };
+}
+
+/**
+ * Connect pharmacy with code. Codes are single-use.
+ */
+function pharmacyConnect(jar, code) {
+  const res = http.post(
+    `${BASE_URL}/v1/auth/pharmacies/connect`,
+    JSON.stringify({ code }),
+    {
+      headers: jsonHeaders(),
+      jar,
+      tags: { name: 'pharmacy_connect' },
+    }
+  );
+  return res.status === 204;
+}
+
+/**
+ * Retry: create code + connect until success or max retries.
+ * Needed because two VUs on the same pharmacy race on a single one-time code.
+ */
+function connectWithFreshCode(pharmacyJar, pharmacy) {
+  for (let attempt = 1; attempt <= CONNECT_MAX_RETRIES; attempt++) {
+    const created = createCodeForPharmacy(
+      pharmacy.app_id,
+      pharmacy.owner_email,
+      pharmacy.owner_password
+    );
+    if (!created.ok) {
+      connectRetries.add(1);
+      sleep(0.3 + Math.random() * 0.5);
+      continue;
+    }
+
+    const connected = pharmacyConnect(pharmacyJar, created.code);
+    if (connected) {
+      return true;
+    }
+
+    // 400 = code already consumed by another VU (or expired)
+    connectRetries.add(1);
+    console.warn(
+      `VU ${__VU} connect attempt ${attempt}/${CONNECT_MAX_RETRIES} failed for ${pharmacy.app_id} code=${created.code}`
+    );
+    sleep(0.2 + Math.random() * 0.6);
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
-// setup() — runs once
-// For each owner: login → list pharmacies → create codes → collect users
-// Stops once we have TARGET_PHARMACIES usable pharmacies
+// setup() — collect pharmacies + users only (no codes; codes are per-VU)
 // ---------------------------------------------------------------------------
 
 export function setup() {
@@ -172,10 +283,8 @@ export function setup() {
   for (const owner of OWNERS) {
     if (pharmacyData.length >= TARGET_PHARMACIES) break;
 
-    // Fresh jar per owner (own session + CSRF)
     const jar = http.cookieJar();
 
-    // 1. Owner login
     const loginRes = http.post(
       `${BASE_URL}/v1/auth/owners/login`,
       JSON.stringify({
@@ -195,7 +304,6 @@ export function setup() {
     }
     console.log(`Owner logged in: ${owner.email}`);
 
-    // 2. List pharmacies for this owner
     const listRes = http.get(`${BASE_URL}/v1/owner/pharmacies/`, {
       headers: jsonHeaders(),
       jar,
@@ -207,10 +315,11 @@ export function setup() {
       continue;
     }
 
-    // Responses are { "data": [...] }
     const pharmacies = unwrapData(listRes.body);
     if (!Array.isArray(pharmacies) || pharmacies.length === 0) {
-      console.warn(`No pharmacies for ${owner.email} (raw body: ${String(listRes.body).slice(0, 200)})`);
+      console.warn(
+        `No pharmacies for ${owner.email} (raw body: ${String(listRes.body).slice(0, 200)})`
+      );
       continue;
     }
 
@@ -224,10 +333,9 @@ export function setup() {
         console.warn('Pharmacy missing app_id, skipping', p);
         continue;
       }
-      if (seenAppIds[appID]) continue; // already collected from another owner
+      if (seenAppIds[appID]) continue;
       seenAppIds[appID] = true;
 
-      // 3. Get detail (includes users) — { "data": { app_id, name, users: [...] } }
       const detailRes = http.get(`${BASE_URL}/v1/owner/pharmacies/${appID}/`, {
         headers: jsonHeaders(),
         jar,
@@ -253,38 +361,11 @@ export function setup() {
         continue;
       }
 
-      // 4. Create apotek code (POST needs CSRF) — empty body, not null
-      const csrf = csrfHeader(jar, 'owner_csrf');
-      const codeRes = http.post(
-        `${BASE_URL}/v1/owner/pharmacies/${appID}/code/create`,
-        '{}',
-        {
-          headers: jsonHeaders(csrf),
-          jar,
-          tags: { name: 'owner_create_code' },
-        }
-      );
-
-      if (!assertOk(codeRes, 'owner_create_code', 201)) {
-        console.warn(
-          `Skip pharmacy ${appID}: create code failed (${codeRes.status}) body=${String(codeRes.body).slice(0, 200)}`
-        );
-        continue;
-      }
-
-      // { "data": { "code": "...", "expires_at": "..." } }
-      const codePayload = unwrapData(codeRes.body);
-      const code = codePayload && codePayload.code;
-      if (!code || typeof code !== 'string' || code.length !== 6) {
-        console.warn(`Skip pharmacy ${appID}: invalid code payload ${JSON.stringify(codePayload)}`);
-        continue;
-      }
-
       pharmacyData.push({
         app_id: appID,
         name: detail.name || p.name || appID,
-        code,
         owner_email: owner.email,
+        owner_password: owner.password,
         users: users.slice(0, USERS_PER_PHARMACY).map((u) => ({
           id: u.id,
           username: u.username || String(u.id),
@@ -292,7 +373,7 @@ export function setup() {
       });
 
       console.log(
-        `  + Pharmacy ${appID} (${detail.name || ''}) owner=${owner.email} code=${code} users=${users
+        `  + Pharmacy ${appID} (${detail.name || ''}) owner=${owner.email} users=${users
           .slice(0, 2)
           .map((u) => u.id)
           .join(',')}`
@@ -320,7 +401,6 @@ export function setup() {
   };
 }
 
-
 // ---------------------------------------------------------------------------
 // default function — one VU = one (pharmacy, user) pair
 // ---------------------------------------------------------------------------
@@ -334,7 +414,6 @@ export default function (data) {
   // Map VU to pharmacy + user index
   // VU 0,1 → pharmacy 0 (user 0 / user 1)
   // VU 2,3 → pharmacy 1
-  // ...
   const vuId = __VU - 1; // 0-based
   const pharmacyIndex = Math.floor(vuId / USERS_PER_PHARMACY) % pharmacies.length;
   const userIndex = vuId % USERS_PER_PHARMACY;
@@ -344,31 +423,31 @@ export default function (data) {
 
   const jar = http.cookieJar();
 
-  // -----------------------------------------------------------------------
-  // 1. Pharmacy Connect
-  // -----------------------------------------------------------------------
-  group('pharmacy_connect', () => {
-    const res = http.post(
-      `${BASE_URL}/v1/auth/pharmacies/connect`,
-      JSON.stringify({ code: pharmacy.code }),
-      {
-        headers: jsonHeaders(),
-        jar,
-        tags: { name: 'pharmacy_connect' },
-      }
-    );
+  // Stagger concurrent VUs on the same pharmacy slightly to reduce code races
+  sleep(userIndex * 0.4 + Math.random() * 0.3);
 
-    const ok = assertOk(res, 'pharmacy_connect', 204);
-    loginErrors.add(ok ? 0 : 1);
-    if (!ok) {
-      // No point continuing this VU iteration
-      sleep(2);
-      return;
-    }
+  // -----------------------------------------------------------------------
+  // 1. Create one-time apotek code + Pharmacy Connect (with retries)
+  // -----------------------------------------------------------------------
+  let connected = false;
+  group('pharmacy_connect', () => {
+    connected = connectWithFreshCode(jar, pharmacy);
+    loginErrors.add(connected ? 0 : 1);
+    check(null, {
+      'pharmacy_connect succeeded': () => connected,
+    });
   });
 
+  if (!connected) {
+    console.error(
+      `VU ${__VU} failed to connect pharmacy ${pharmacy.app_id} after ${CONNECT_MAX_RETRIES} retries`
+    );
+    sleep(2);
+    return;
+  }
+
   // -----------------------------------------------------------------------
-  // 2. Landing (optional, gives users list — we already have ids)
+  // 2. Landing
   // -----------------------------------------------------------------------
   group('pharmacy_landing', () => {
     const res = http.get(`${BASE_URL}/v1/pharmacy/landing`, {
@@ -405,15 +484,11 @@ export default function (data) {
   });
 
   // -----------------------------------------------------------------------
-  // 4. Steady-state GET loop (runs until the scenario ends)
+  // 4. Steady-state GET loop
   // -----------------------------------------------------------------------
-  // Because the scenario is time-based, we just keep looping while the VU is alive.
-  // Each iteration does a realistic set of reads with think time.
-
   let productIds = [];
 
   while (true) {
-    // User check
     group('user_check', () => {
       const res = http.get(`${BASE_URL}/v1/auth/users/check`, {
         headers: jsonHeaders(),
@@ -424,7 +499,6 @@ export default function (data) {
     });
     sleep(randomThink(0.5, 1.5));
 
-    // Products list (paginated)
     group('products_list', () => {
       const page = 1;
       const size = 20;
@@ -448,7 +522,6 @@ export default function (data) {
     });
     sleep(randomThink(1, 2.5));
 
-    // Product detail (if we have ids)
     if (productIds.length > 0) {
       group('product_detail', () => {
         const id = productIds[Math.floor(Math.random() * productIds.length)];
@@ -463,7 +536,6 @@ export default function (data) {
       sleep(randomThink(0.8, 2));
     }
 
-    // Units
     group('units_list', () => {
       const res = http.get(`${BASE_URL}/v1/user/products/units/`, {
         headers: jsonHeaders(),
@@ -474,7 +546,6 @@ export default function (data) {
     });
     sleep(randomThink(0.5, 1.5));
 
-    // Profile
     group('user_profile', () => {
       const res = http.get(`${BASE_URL}/v1/user/users/profile`, {
         headers: jsonHeaders(),
@@ -485,12 +556,4 @@ export default function (data) {
     });
     sleep(randomThink(1, 3));
   }
-}
-
-// ---------------------------------------------------------------------------
-// Utils
-// ---------------------------------------------------------------------------
-
-function randomThink(minSec, maxSec) {
-  return minSec + Math.random() * (maxSec - minSec);
 }
