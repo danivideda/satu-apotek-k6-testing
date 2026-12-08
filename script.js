@@ -2,8 +2,8 @@
  * Satu Apotek — k6 load test
  *
  * Goal:
- *   - 5 pharmacies active in parallel
- *   - 2 users per pharmacy (10 concurrent VUs)
+ *   - 25 pharmacies active in parallel (5 owners × 5 pharmacies)
+ *   - 5 users per pharmacy → 125 concurrent VUs
  *   - Each VU creates its own apotek code (codes are single-use on connect)
  *   - Pharmacy connect → user login → realistic GET loop
  *
@@ -13,8 +13,8 @@
  *
  * Prerequisites:
  *   - Backend running
- *   - DB seeded (just seed)
- *   - Owners (default): seed1@gmail.com, seed2@gmail.com / password123
+ *   - DB seeded (just seed) — 5 owners, 5 pharmacies/owner, 5 users/pharmacy
+ *   - Owners (default): seed1..seed5@gmail.com / password123
  *   - Users per pharmacy: password 123456
  *
  * Important:
@@ -33,16 +33,19 @@ import { Trend, Rate, Counter } from 'k6/metrics';
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
 const USER_PASSWORD = __ENV.USER_PASSWORD || '123456';
-const TARGET_PHARMACIES = Number(__ENV.TARGET_PHARMACIES || 5);
-const USERS_PER_PHARMACY = 2; // fixed by seed data (user1 + user2)
-const CONNECT_MAX_RETRIES = Number(__ENV.CONNECT_MAX_RETRIES || 5);
+const TARGET_VUS = Number(__ENV.TARGET_VUS || 125);
+const USERS_PER_PHARMACY = Number(__ENV.USERS_PER_PHARMACY || 5); // seed: user1..user5
+const TARGET_PHARMACIES = Number(
+  __ENV.TARGET_PHARMACIES || Math.ceil(TARGET_VUS / USERS_PER_PHARMACY)
+); // default 25
+const CONNECT_MAX_RETRIES = Number(__ENV.CONNECT_MAX_RETRIES || 8);
 
 /**
  * Owners used during setup to collect pharmacies.
- * Default: both seed owners from `just seed`.
+ * Default: seed1..seed5 from `just seed` (PR #12 scale).
  *
  * Override via env (JSON array):
- *   -e OWNERS='[{"email":"seed1@gmail.com","password":"password123"},{"email":"seed2@gmail.com","password":"password123"}]'
+ *   -e OWNERS='[{"email":"seed1@gmail.com","password":"password123"},...]'
  */
 function loadOwners() {
   if (__ENV.OWNERS) {
@@ -56,6 +59,9 @@ function loadOwners() {
   return [
     { email: 'seed1@gmail.com', password: 'password123' },
     { email: 'seed2@gmail.com', password: 'password123' },
+    { email: 'seed3@gmail.com', password: 'password123' },
+    { email: 'seed4@gmail.com', password: 'password123' },
+    { email: 'seed5@gmail.com', password: 'password123' },
   ];
 }
 
@@ -78,11 +84,11 @@ export const options = {
       executor: 'ramping-vus',
       startVUs: 0,
       stages: [
-        { duration: '15s', target: 10 }, // ramp-up to 10 VUs (5 pharmacies × 2 users)
-        { duration: '3m', target: 10 }, // steady state 3 minutes
-        { duration: '15s', target: 0 }, // ramp-down
+        { duration: '1m', target: TARGET_VUS }, // ramp-up to 125 VUs
+        { duration: '10m', target: TARGET_VUS }, // steady state 10 minutes
+        { duration: '1m', target: 0 }, // ramp-down
       ],
-      gracefulRampDown: '10s',
+      gracefulRampDown: '30s',
     },
   },
   thresholds: {
@@ -374,7 +380,7 @@ export function setup() {
 
       console.log(
         `  + Pharmacy ${appID} (${detail.name || ''}) owner=${owner.email} users=${users
-          .slice(0, 2)
+          .slice(0, USERS_PER_PHARMACY)
           .map((u) => u.id)
           .join(',')}`
       );
@@ -412,8 +418,8 @@ export default function (data) {
   }
 
   // Map VU to pharmacy + user index
-  // VU 0,1 → pharmacy 0 (user 0 / user 1)
-  // VU 2,3 → pharmacy 1
+  // VU 0..4 → pharmacy 0 (user 0..4)
+  // VU 5..9 → pharmacy 1
   const vuId = __VU - 1; // 0-based
   const pharmacyIndex = Math.floor(vuId / USERS_PER_PHARMACY) % pharmacies.length;
   const userIndex = vuId % USERS_PER_PHARMACY;

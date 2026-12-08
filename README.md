@@ -1,31 +1,34 @@
 # Satu Apotek — k6 Load Test
 
-Simulates **5 pharmacies × 2 concurrent users** (10 VUs) doing realistic read flows.
+Simulates **25 pharmacies × 5 concurrent users** (**125 VUs**) doing realistic read flows.
+
+Aligned with seed scale from [satu-apotek-be#12](https://github.com/danivideda/satu-apotek-be/pull/12):
+5 owners × 5 pharmacies × 5 users.
 
 ## What it does
 
 1. **setup()** (once)
-   - Login **multiple owners** (default: `seed1@gmail.com` + `seed2@gmail.com`)
+   - Login **5 owners** (`seed1` … `seed5@gmail.com`)
    - For each owner: list pharmacies → fetch detail (users)
-   - Collect until **5 pharmacies** (or whatever `TARGET_PHARMACIES` is)
+   - Collect until **25 pharmacies** (or `TARGET_PHARMACIES`)
 2. **Each VU**
    - Owner login → create one-time apotek code → Pharmacy Connect (retries on race)
    - User Login (`user_id` + `123456`)
    - Loop of GETs: user check → products list → product detail → units → profile
      (with 0.5–3 s think time)
 
-Steady state: **3 minutes** at 10 VUs.
+Steady state: **10 minutes** at **125 VUs**.
 
 ## Important: one-time apotek codes
 
 Backend **deletes** the apotek code after a successful `POST /v1/auth/pharmacies/connect`.
 
-So each VU creates its own code (owner login → create code → connect), with retries when two VUs race on the same pharmacy.
+So each VU creates its own code (owner login → create code → connect), with retries when VUs race on the same pharmacy.
 
 ## Prerequisites
 
 - Backend running (default `http://localhost:8080`)
-- Database seeded:
+- Database seeded (after PR #12 seed scale):
 
 ```bash
 just seed
@@ -36,19 +39,19 @@ just seed
 ## Run
 
 ```bash
-# Default (localhost:8080, both seed owners)
+# Default (localhost:8080, 125 VUs, 10m steady)
 k6 run script.js
 
 # Custom base URL
 k6 run -e BASE_URL=http://localhost:8080 script.js
 
-# Override owners (JSON array) + other knobs
+# Override scale / owners
 k6 run \
   -e BASE_URL=http://localhost:8080 \
-  -e OWNERS='[{"email":"seed1@gmail.com","password":"password123"},{"email":"seed2@gmail.com","password":"password123"}]' \
-  -e USER_PASSWORD=123456 \
-  -e TARGET_PHARMACIES=5 \
-  -e CONNECT_MAX_RETRIES=5 \
+  -e TARGET_VUS=125 \
+  -e USERS_PER_PHARMACY=5 \
+  -e TARGET_PHARMACIES=25 \
+  -e CONNECT_MAX_RETRIES=8 \
   script.js
 ```
 
@@ -70,4 +73,4 @@ k6 run --out json=results.json script.js
 - Only **GETs** + required writes (create apotek code) are used.
 - Cookies handled per VU via the cookie jar.
 - CSRF header sent for owner `code/create` POST.
-- Setup walks all owners until it has enough pharmacies with ≥2 users.
+- Setup walks all owners until it has enough pharmacies with ≥5 users.
